@@ -1,0 +1,128 @@
+# Add a video and a caption with the same name to posts/ in one commit:
+#   posts/my-reel.mp4  +  posts/my-reel.txt
+# The video is converted and posted as a Reel with that caption.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   IG_ACCESS_TOKEN  long-lived Instagram token
+#   GH_PAT           fine-grained GitHub token, this repo only, "Secrets: Read and write"
+name: Instagram
+
+on:
+  push:
+    branches: [main]
+    paths: ["posts/**"]
+  schedule:
+    - cron: "17 4 1 * *" # monthly token refresh
+  workflow_dispatch: # run by hand to refresh the token now
+
+env:
+  API: https://graph.instagram.com/v27.0
+
+jobs:
+  publish:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency: instagram-publish
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: reel-${{ github.run_id }}
+      BEFORE: ${{ github.event.before }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the new video and its caption
+        id: find
+        run: |
+          mapfile -d '' -t files < <(git diff -z --no-renames --name-only --diff-filter=A "$BEFORE" "$GITHUB_SHA" -- \
+            ':(icase)posts/*.mp4' ':(icase)posts/*.mov')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No new video, nothing to post"; exit 0
+          fi
+          if [ "${#files[@]}" -gt 1 ]; then
+            echo "::error::Add one video per commit"; exit 1
+          fi
+          caption="${files[0]%.*}.txt"
+          if [ ! -s "$caption" ]; then
+            echo "::error::Missing caption file $caption"; exit 1
+          fi
+          cp "${files[0]}" "$RUNNER_TEMP/source-video"
+          cp "$caption" "$RUNNER_TEMP/caption.txt"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
+      - name: Convert the video and give it a public link
+        if: steps.find.outputs.found == 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          ffmpeg -hide_banner -loglevel warning -i "$RUNNER_TEMP/source-video" \
+            -vf "scale='min(1080,iw)':-2,fps=30,format=yuv420p" \
+            -c:v libx264 -crf 20 -maxrate 20M -bufsize 40M \
+            -c:a aac -b:a 128k -ar 48000 -ac 2 \
+            -use_editlist 0 -movflags +faststart instagram-ready.mp4
+          if [ "$(stat -c %s instagram-ready.mp4)" -gt 300000000 ]; then
+            echo "::error::Converted video is over Instagram's 300 MB limit"; exit 1
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/caption.txt"
+          gh release upload "$TAG" instagram-ready.mp4 --clobber
+
+      - name: Publish the Reel
+        if: steps.find.outputs.found == 'true'
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+        run: |
+          # Calls the API; on failure prints Instagram's error message.
+          api() {
+            local out
+            if ! out=$(curl -sS --fail-with-body -H "Authorization: Bearer $IG_ACCESS_TOKEN" "$@"); then
+              echo "::error::Instagram said: $out" >&2
+              return 1
+            fi
+            printf '%s' "$out"
+          }
+
+          VIDEO_URL=$(gh release view "$TAG" --json assets \
+            --jq '.assets[] | select(.name == "instagram-ready.mp4") | .url')
+
+          response=$(api "$API/me/media" \
+            --data-urlencode "media_type=REELS" \
+            --data-urlencode "video_url=$VIDEO_URL" \
+            --data-urlencode "caption@$RUNNER_TEMP/caption.txt")
+          container=$(jq -er .id <<<"$response")
+
+          status=IN_PROGRESS
+          for attempt in $(seq 1 10); do
+            sleep 60
+            response=$(api "$API/$container?fields=status_code,status")
+            status=$(jq -r .status_code <<<"$response")
+            echo "Check $attempt: $status"
+            [ "$status" = "IN_PROGRESS" ] || break
+          done
+          if [ "$status" != "FINISHED" ]; then
+            echo "::error::Video not accepted: $response"; exit 1
+          fi
+
+          api "$API/me/media_publish" --data-urlencode "creation_id=$container"
+          echo "Reel published"
+
+  refresh-token:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Renew the Instagram token for another 60 days
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          response=$(curl -sS --fail -G https://graph.instagram.com/refresh_access_token \
+            --data-urlencode "grant_type=ig_refresh_token" \
+            --data-urlencode "access_token=$IG_ACCESS_TOKEN")
+          new=$(jq -er .access_token <<<"$response")
+          echo "::add-mask::$new"
+          printf '%s' "$new" | gh secret set IG_ACCESS_TOKEN --repo "$GITHUB_REPOSITORY"
